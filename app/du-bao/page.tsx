@@ -193,8 +193,7 @@ export default function ForecastPage() {
         setTrainProg({ epoch: 0, total: epochs, loss: 0 });
         const mlp = await trainForecastMLP(past, lookback, hidden, epochs, 0.5, 42, setTrainProg);
         numbers = predictTopK(mlp, past, lookback, k);
-      } else if (model === 'all') {
-        // Ensemble: train MLP một lần rồi Borda-fusion với tần suất + PageRank
+      } else if (model === 'all') {        // Ensemble: train MLP một lần rồi Borda-fusion với tần suất + PageRank
         setPhase('training');
         setTrainProg({ epoch: 0, total: epochs, loss: 0 });
         const mlp = await trainForecastMLP(past, lookback, hidden, epochs, 0.5, 42, setTrainProg);
@@ -206,6 +205,26 @@ export default function ForecastPage() {
         numbers = freqTopK(past, k);
       }
       setSim({ numbers, dataRange });
+      // Minh bạch khi bộ số trùng kỳ gần đây: dữ liệu train của 2 kỳ gần nhau
+      // trùng ~98% + mô hình học cấu trúc tần suất biến đổi chậm → top-k ít đổi.
+      // Đây là hành vi đúng, không phải lỗi — ghi chú để khỏi nhầm là treo máy.
+      const sameSet = (a: string[], b: string[]) =>
+        a.length === b.length && a.every((n) => b.includes(n));
+      const dup = [...entries, ...localEntries].find(
+        (e) =>
+          entryMien(e) === mien &&
+          e.model === model &&
+          e.k === k &&
+          e.targetDate !== targetDate &&
+          sameSet(e.numbers, numbers),
+      );
+      if (dup) {
+        setNotice(
+          `Bộ số này trùng với mô phỏng ngày ${displayDate(dup.targetDate)} — bình thường: ` +
+            `dữ liệu train 2 kỳ gần nhau trùng ~98%, mô hình deterministic (seed cố định) ` +
+            `nên top-${k} gần như không đổi.`,
+        );
+      }
       setPhase('preview');
     } catch (e) {
       setErr(e instanceof Error ? e.message : 'Mô phỏng thất bại, thử lại.');
