@@ -7,6 +7,9 @@
  *    + block từng tỉnh, các hàng giải theo thứ tự tám→bảy→sáu→năm→tư→ba→nhì→nhất→ĐB
  *    + có hoặc không có label "Giải tám"... trong HTML
  *    + thử mọi vị trí neo tên tỉnh (phòng nav/dropdown chứa tên tỉnh)
+ * - Chốt kiểm tra (06/10): parse chỉ "ok" khi ĐỦ 100% — đúng ngày, đủ đài
+ *   theo lịch, đủ hạng giải, đúng số chữ số. Thiếu là null → caller rơi về
+ *   seed kèm lý do trung thực, không để dữ liệu thiếu lọt vào masterdata.
  * - Trả về kèm `stage` để chẩn đoán: ok | http-error | fetch-error | parse-error.
  */
 import * as cheerio from 'cheerio';
@@ -536,27 +539,22 @@ function parsePageByClass(html: string, date: string): DayResult | null {
 
   const $ = cheerio.load(html);
 
-  // h1 khớp đúng ngày yêu cầu
-  const h1El = $('h1.pagetitle')
+  // Tiêu đề mang ngày của mục miền Nam: h1.pagetitle (định dạng cũ) hoặc
+  // div.title "KẾT QUẢ XỔ SỐ Miền Nam - DD/MM/YYYY" (định dạng từ 10/2026).
+  // Lấy box_kqxs gần nhất chứa tiêu đề → giới hạn đúng section của ngày
+  // (TP. HCM quay cả thứ 2 và thứ 7 nên không được quét toàn trang).
+  const titleEl = $('h1.pagetitle, div.title')
     .toArray()
     .find((el) => {
-      const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec($(el).text());
+      const t = $(el).text();
+      if (!/KẾT QUẢ XỔ SỐ/i.test(t)) return false;
+      const m = /(\d{2})\/(\d{2})\/(\d{4})/.exec(t);
       return !!m && `${m[1]}-${m[2]}-${m[3]}` === date;
     });
-  if (!h1El) return null;
+  if (!titleEl) return null;
   type Sel = ReturnType<ReturnType<typeof cheerio.load>>;
-  const h1: Sel = $(h1El);
-
-  // Các div.box_kqxs sau h1 này, trước h1 của ngày kế tiếp.
-  // (TP. HCM xuất hiện cả thứ 2 và thứ 7 nên phải giới hạn theo ngày,
-  // không quét toàn trang.)
-  const boxes: Sel[] = [];
-  let sib: Sel = h1.next();
-  while (sib.length > 0 && !sib.is('h1.pagetitle')) {
-    if (sib.is('div.box_kqxs')) boxes.push(sib);
-    sib = sib.next();
-  }
-  const roots: Sel[] = boxes.length > 0 ? boxes : [$('body')];
+  const box: Sel = $(titleEl).closest('div.box_kqxs');
+  const roots: Sel[] = box.length > 0 ? [box] : [$('body')];
 
   const provinces: ProvinceResult[] = [];
   const seen = new Set<string>();
@@ -594,7 +592,9 @@ function parsePageByClass(html: string, date: string): DayResult | null {
     });
     if (provinces.length > 0) break;
   }
-  if (provinces.length === 0) return null;
+  // Chốt kiểm tra: phải ĐỦ 100% đài theo lịch của ngày (thiếu 1 đài = trang
+  // chưa đủ số hoặc cấu trúc đổi → trả null để không lọt dữ liệu thiếu).
+  if (provinces.length !== schedule.length) return null;
 
   // Sắp xếp theo đúng lịch quay để thứ tự cột ổn định
   const order = new Map(schedule.map((s, i) => [s.province, i]));
@@ -625,13 +625,22 @@ function parsePageByText(html: string, date: string): DayResult | null {
   if (headIdx < 0) return null;
 
   // 2. Giới hạn section miền Nam: đến mục Điện toán / miền Bắc / miền Trung
-  //    hoặc heading ngày kế tiếp. KHÔNG cắt ở "giaidb" vì cột label của chính
-  //    miền Nam cũng chứa "Giải ĐB"; bỏ qua title "KẾT QUẢ XỔ SỐ Miền Nam".
+  //    hoặc heading KẾT QUẢ của NGÀY KHÁC (kể cả khi vẫn là miền Nam — trang
+  //    liệt kê nhiều ngày, mỗi ngày một section). KHÔNG cắt ở "giaidb" vì cột
+  //    label của chính miền Nam cũng chứa "Giải ĐB".
   let endIdx = lines.length;
   for (let i = headIdx + 1; i < lines.length; i++) {
     const n = norm(lines[i]);
     if (!/ketquaxoso/.test(n)) continue;
-    if (/miennam/.test(n)) continue; // chính mục miền Nam đang xét
+    if (/miennam/.test(n)) {
+      // Heading miền Nam của ngày khác → hết section của ngày đang xét.
+      const dm = /(\d{2})\/(\d{2})\/(\d{4})/.exec(lines[i]);
+      if (dm && `${dm[1]}-${dm[2]}-${dm[3]}` !== date) {
+        endIdx = i;
+        break;
+      }
+      continue;
+    }
     endIdx = i;
     break;
   }
@@ -663,7 +672,8 @@ function parsePageByText(html: string, date: string): DayResult | null {
     }
     if (prizes) provinces.push({ province: s.province, code: s.code, prizes });
   }
-  if (provinces.length === 0) return null;
+  // Chốt kiểm tra: phải ĐỦ 100% đài theo lịch của ngày (như parsePageByClass).
+  if (provinces.length !== schedule.length) return null;
 
   return { date, weekday, mien: 'nam', provinces };
 }

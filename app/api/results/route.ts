@@ -39,7 +39,7 @@ export async function GET(req: NextRequest) {
         ? `máy chủ nguồn trả lỗi HTTP ${detail.httpStatus ?? ''}`.trim()
         : detail.stage === 'fetch-error'
           ? 'không kết nối được máy chủ nguồn'
-          : 'không đọc được cấu trúc trang nguồn';
+          : 'không đọc được cấu trúc trang nguồn (chốt kiểm tra: đúng ngày, đủ đài, đủ giải, đúng số chữ số)';
     note = `Dữ liệu mẫu demo offline — không phải kết quả quay số thật (${reason}).`;
   }
 
