@@ -1437,6 +1437,56 @@ export default function LabPage() {
           </div>
         )}
       </div>
+
+      <div className="card">
+        <h3>8. Đấu nối sang trang Dự báo — điểm chốt của vòng lặp</h3>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Lab là bàn thí nghiệm, <b>Dự báo là điểm chốt</b>: chỉ những mô hình đã
+          kiểm định ở Lab mới được đưa vào dropdown mô hình của trang Dự báo,
+          và cùng một hàm train được dùng ở cả hai nơi — Lab chấm trên tập test
+          quá khứ, Dự báo train lại trên toàn bộ quá khứ trước ngày mục tiêu.
+        </p>
+        <p style={{ fontSize: 14 }}>
+          <b>Cách vận hành Lab → Dự báo:</b>
+          <br />1. <b>Lab kiểm định</b> (mục 4, 7e): precision@k trên test quá khứ + null check mục 6.
+          <br />2. <b>Dự báo train lại</b>: cùng hàm train, nhưng trên toàn bộ quá khứ trước ngày mục tiêu (không tách test — "test" chính là tương lai).
+          <br />3. <b>Nhật ký</b>: lưu snapshot top-k <b>trước</b> giờ quay (chế độ shadow).
+          <br />4. <b>Đối chiếu</b>: sau quay, cron 18:35 hoặc nút "Đối chiếu ngay" so với kết quả thật.
+          <br />5. <b>Mức độ tiến hóa</b>: precision trung bình theo mô hình, so với baseline ngẫu nhiên.
+        </p>
+        <table className="grid">
+          <thead>
+            <tr>
+              <th>Lab</th>
+              <th>Mô hình ở trang Dự báo</th>
+              <th>Trạng thái đấu nối</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><td>Mục 3 — MLP</td><td>MLP (mạng nơ-ron)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 5 — PageRank</td><td>Đồ thị tri thức (PageRank)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 4 — Borda 3 mô hình</td><td>Tất cả (kết hợp 3 mô hình)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7e — Bagging</td><td>Bagging (3 MLP bootstrap)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7e — Random subspaces</td><td>Random subspaces (3 MLP)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7e — Soft voting</td><td>Soft voting (MLP + tần suất)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7e — Hard voting</td><td>Hard voting (MLP + tần suất)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7e — Blending</td><td>Blending (trọng số hold-out)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7e — Gradient boosting</td><td>Gradient boosting (3 learner)</td><td>✅ Đã nối</td></tr>
+            <tr><td>Mục 7a — PCA</td><td>—</td><td>Chỉ phân tích trong Lab (mô tả phương sai)</td></tr>
+            <tr><td>Mục 7b — K-means</td><td>—</td><td>Chỉ phân tích trong Lab (khám phá cụm)</td></tr>
+            <tr><td>Mục 7c — EFA</td><td>—</td><td>Chỉ phân tích trong Lab (mô tả nhân tố ẩn)</td></tr>
+            <tr><td>Mục 7d — LDA</td><td>—</td><td>Chỉ kiểm định trong Lab (một số; làm mô hình dự báo cần 100 bài toán nhị phân — quá nặng, không đưa vào)</td></tr>
+          </tbody>
+        </table>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Điểm đấu nối trong code: <code>lib/ensemble2.ts</code> (trainBagging,
+          trainSubspaces, trainGradBoost, softVote, hardVote, blendWeights) được
+          gọi từ cả Lab mục 7e (đánh giá) và{' '}
+          <code>lib/forecastModel.ts → predictEnsembleTopK</code> (dự báo thật).
+          Tần suất dùng chung là <code>freqCounts</code> trên toàn bộ quá khứ —
+          đúng chuẩn của mô hình tần suất, không rò rỉ tương lai.
+        </p>
+      </div>
     </div>
   );
 }

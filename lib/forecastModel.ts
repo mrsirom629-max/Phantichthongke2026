@@ -8,6 +8,16 @@ import { MLP, buildDataset, lotoOfDay, topK } from './nn';
 import { cmpDate } from './stats';
 import type { DayResult } from './types';
 import { fmtNum } from './forecast';
+import {
+  blendWeights,
+  hardVote,
+  softVote,
+  trainBagging,
+  trainGradBoost,
+  trainSubspaces,
+  weightedVote,
+  type ScoreFn,
+} from './ensemble2';
 
 export interface TrainProgress {
   epoch: number;
@@ -100,4 +110,68 @@ export async function trainForecastMLP(
   const mlp = new MLP([100, hidden, 100], seed);
   await trainAsync(mlp, ds.X, ds.Y, epochs, lr, 25, onProgress);
   return mlp;
+}
+
+/**
+ * Các mô hình ensemble của Lab mục 7e, đưa vào pipeline Dự báo.
+ * Điểm đấu nối Lab → Dự báo: cùng một hàm train (trainBagging, trainSubspaces,
+ * trainGradBoost, softVote, hardVote, blendWeights) mà Lab dùng để kiểm định
+ * trên tập test quá khứ — ở đây train lại trên TOÀN BỘ quá khứ trước ngày mục
+ * tiêu rồi dự báo kỳ tiếp theo. Tần suất dùng chung là freqCounts trên toàn
+ * bộ quá khứ (đúng chuẩn freqTopK), không rò rỉ tương lai.
+ * Blending tách hold-out 30% trong train để học trọng số (không nhìn test).
+ */
+export type EnsembleForecastKind = 'bag' | 'sub' | 'soft' | 'hard' | 'blend' | 'gb';
+
+export function predictEnsembleTopK(
+  kind: EnsembleForecastKind,
+  days: DayResult[],
+  lookback: number,
+  hidden: number,
+  epochs: number,
+  k: number,
+): string[] {
+  const ds = buildDataset(days, lookback);
+  if (ds.X.length === 0) throw new Error('Không đủ dữ liệu để dựng mẫu huấn luyện.');
+  const feature = featureForNext(days, lookback);
+  const freqFn: ScoreFn = () => freqCounts(days);
+  const LEARNERS = 3;
+  let scoreFn: ScoreFn;
+  switch (kind) {
+    case 'bag':
+      scoreFn = trainBagging(ds.X, ds.Y, { learners: LEARNERS, hidden, epochs, lr: 0.5, seed: 101 });
+      break;
+    case 'sub':
+      scoreFn = trainSubspaces(ds.X, ds.Y, { learners: LEARNERS, hidden, epochs, lr: 0.5, seed: 102, frac: 0.5 });
+      break;
+    case 'gb':
+      scoreFn = trainGradBoost(ds.X, ds.Y, { learners: LEARNERS, hidden, epochs, lr: 0.5, seed: 103, learnRate: 0.3 });
+      break;
+    case 'soft': {
+      const mlp = new MLP([100, hidden, 100], 42);
+      mlp.fit(ds.X, ds.Y, epochs, 0.5);
+      scoreFn = softVote([(x) => mlp.forward(x), freqFn]);
+      break;
+    }
+    case 'hard': {
+      const mlp = new MLP([100, hidden, 100], 42);
+      mlp.fit(ds.X, ds.Y, epochs, 0.5);
+      scoreFn = hardVote([(x) => mlp.forward(x), freqFn], k);
+      break;
+    }
+    case 'blend': {
+      const nBl = Math.max(1, Math.floor(ds.X.length * 0.3));
+      const Xsub = ds.X.slice(0, ds.X.length - nBl);
+      const Ysub = ds.Y.slice(0, ds.Y.length - nBl);
+      const Xbl = ds.X.slice(ds.X.length - nBl);
+      const Ybl = ds.Y.slice(ds.Y.length - nBl);
+      const mlp = new MLP([100, hidden, 100], 43);
+      mlp.fit(Xsub, Ysub, epochs, 0.5);
+      const mlpSubFn: ScoreFn = (x) => mlp.forward(x);
+      const w = blendWeights([mlpSubFn, freqFn], Xbl, Ybl, k);
+      scoreFn = weightedVote([mlpSubFn, freqFn], w);
+      break;
+    }
+  }
+  return topK(scoreFn(feature), k).map((i) => fmtNum(String(i)));
 }

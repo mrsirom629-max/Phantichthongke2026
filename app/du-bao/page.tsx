@@ -2,7 +2,14 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { loadDaysLive } from '@/lib/liveDays';
-import { freqTopK, predictTopK, trainForecastMLP, type TrainProgress } from '@/lib/forecastModel';
+import {
+  freqTopK,
+  predictEnsembleTopK,
+  predictTopK,
+  trainForecastMLP,
+  type EnsembleForecastKind,
+  type TrainProgress,
+} from '@/lib/forecastModel';
 import { graphTopK } from '@/lib/graph';
 import { ensembleTopK } from '@/lib/ensemble';
 import {
@@ -19,6 +26,11 @@ import type { DayResult, Mien } from '@/lib/types';
 
 const LOCAL_KEY = 'fc-log-local-v1';
 const DEFAULT_K = 10;
+
+/** Các mô hình ensemble từ Lab mục 7e — dùng chung tham số MLP (lookback/hidden/epochs). */
+const ENSEMBLE_MODELS: ForecastModel[] = ['bag', 'sub', 'soft', 'hard', 'blend', 'gb'];
+const usesMlpParams = (m: ForecastModel): boolean =>
+  m === 'mlp' || m === 'all' || ENSEMBLE_MODELS.includes(m);
 
 type SimPhase = 'idle' | 'loading-days' | 'training' | 'preview' | 'saving' | 'done';
 
@@ -198,6 +210,19 @@ export default function ForecastPage() {
         setTrainProg({ epoch: 0, total: epochs, loss: 0 });
         const mlp = await trainForecastMLP(past, lookback, hidden, epochs, 0.5, 42, setTrainProg);
         numbers = ensembleTopK(mlp, past, lookback, k);
+      } else if (ENSEMBLE_MODELS.includes(model)) {
+        // Ensemble từ Lab mục 7e: train 3 learner nên epoch giới hạn 100 để
+        // tránh đơ trình duyệt (điểm đấu nối Lab → Dự báo, xem ghi chú dưới form).
+        setPhase('training');
+        await new Promise((r) => setTimeout(r, 30));
+        numbers = predictEnsembleTopK(
+          model as EnsembleForecastKind,
+          past,
+          lookback,
+          hidden,
+          Math.min(epochs, 100),
+          k,
+        );
       } else if (model === 'graph') {
         // Đồ thị tri thức: PageRank trên đồ thị đồng xuất hiện của 90 ngày quá khứ
         numbers = graphTopK(past, k);
@@ -437,6 +462,12 @@ export default function ForecastPage() {
               <option value="freq">{MODEL_LABELS.freq}</option>
               <option value="graph">{MODEL_LABELS.graph}</option>
               <option value="all">{MODEL_LABELS.all}</option>
+              <option value="bag">{MODEL_LABELS.bag}</option>
+              <option value="sub">{MODEL_LABELS.sub}</option>
+              <option value="soft">{MODEL_LABELS.soft}</option>
+              <option value="hard">{MODEL_LABELS.hard}</option>
+              <option value="blend">{MODEL_LABELS.blend}</option>
+              <option value="gb">{MODEL_LABELS.gb}</option>
             </select>
           </div>
           <div className="field">
@@ -463,7 +494,7 @@ export default function ForecastPage() {
         <div className="row" style={{ marginTop: 8 }}>
           <div className="field">
             <label htmlFor="lookback">Lookback</label>
-            <select id="lookback" value={lookback} onChange={(e) => setLookback(Number(e.target.value))} disabled={model !== 'mlp' && model !== 'all'}>
+            <select id="lookback" value={lookback} onChange={(e) => setLookback(Number(e.target.value))} disabled={!usesMlpParams(model)}>
               {[3, 5, 10].map((v) => (
                 <option key={v} value={v}>
                   {v}
@@ -473,7 +504,7 @@ export default function ForecastPage() {
           </div>
           <div className="field">
             <label htmlFor="hidden">Nơ-ron ẩn</label>
-            <select id="hidden" value={hidden} onChange={(e) => setHidden(Number(e.target.value))} disabled={model !== 'mlp' && model !== 'all'}>
+            <select id="hidden" value={hidden} onChange={(e) => setHidden(Number(e.target.value))} disabled={!usesMlpParams(model)}>
               {[16, 32, 64].map((v) => (
                 <option key={v} value={v}>
                   {v}
@@ -483,7 +514,7 @@ export default function ForecastPage() {
           </div>
           <div className="field">
             <label htmlFor="epochs">Epoch</label>
-            <select id="epochs" value={epochs} onChange={(e) => setEpochs(Number(e.target.value))} disabled={model !== 'mlp' && model !== 'all'}>
+            <select id="epochs" value={epochs} onChange={(e) => setEpochs(Number(e.target.value))} disabled={!usesMlpParams(model)}>
               {[50, 200, 500].map((v) => (
                 <option key={v} value={v}>
                   {v}
@@ -497,6 +528,15 @@ export default function ForecastPage() {
             Chế độ <b>Tất cả</b>: train MLP một lần, rồi cộng điểm Borda theo thứ hạng của cả 3
             mô hình (MLP + tần suất + PageRank) để chốt top-k. Điểm số chỉ dùng để xếp hạng,
             không phải xác suất trúng.
+          </p>
+        )}
+        {ENSEMBLE_MODELS.includes(model) && (
+          <p className="muted" style={{ marginTop: 8, fontSize: 12 }}>
+            Mô hình ensemble từ <b>Lab mục 7e</b> — cùng hàm train mà Lab dùng để kiểm định
+            trên tập test quá khứ, ở đây train lại trên toàn bộ quá khứ trước ngày mục tiêu.
+            Epoch giới hạn 100 (train 3 learner) để tránh đơ trình duyệt; quá trình có thể
+            mất vài chục giây. Sau khi lưu, mô hình này xuất hiện ở mục 3 "Mức độ tiên hóa"
+            và được đối chiếu như mọi mô hình khác — đó là điểm chốt của vòng lặp.
           </p>
         )}
         {phase === 'loading-days' && (

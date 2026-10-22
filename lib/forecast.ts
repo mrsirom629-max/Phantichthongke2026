@@ -14,7 +14,17 @@
 import type { DayResult, Mien } from './types';
 import { lotoOf, analysisProvinces } from './stats';
 
-export type ForecastModel = 'mlp' | 'freq' | 'graph' | 'all';
+export type ForecastModel =
+  | 'mlp'
+  | 'freq'
+  | 'graph'
+  | 'all'
+  | 'bag'
+  | 'sub'
+  | 'soft'
+  | 'hard'
+  | 'blend'
+  | 'gb';
 
 export interface ForecastParams {
   lookback: number;
@@ -69,6 +79,12 @@ export const MODEL_VERSIONS: Record<ForecastModel, string> = {
   freq: 'freq-topk-v1',
   graph: 'graph-pagerank-cooccur-v1',
   all: 'ensemble-borda-mlp-freq-graph-v1',
+  bag: 'ensemble-bagging-3mlp-bootstrap-v1',
+  sub: 'ensemble-subspaces-3mlp-half-v1',
+  soft: 'ensemble-softvote-mlp-freq-v1',
+  hard: 'ensemble-hardvote-mlp-freq-v1',
+  blend: 'ensemble-blending-mlp-freq-holdout-v1',
+  gb: 'ensemble-gradboost-3mlp-residual-v1',
 };
 
 export const MODEL_LABELS: Record<ForecastModel, string> = {
@@ -76,6 +92,12 @@ export const MODEL_LABELS: Record<ForecastModel, string> = {
   freq: 'Tần suất (baseline)',
   graph: 'Đồ thị tri thức (PageRank)',
   all: 'Tất cả (kết hợp 3 mô hình)',
+  bag: 'Bagging (3 MLP bootstrap)',
+  sub: 'Random subspaces (3 MLP)',
+  soft: 'Soft voting (MLP + tần suất)',
+  hard: 'Hard voting (MLP + tần suất)',
+  blend: 'Blending (trọng số hold-out)',
+  gb: 'Gradient boosting (3 learner)',
 };
 
 /** Tập lô tô phân biệt trong một ngày (2 chữ số cuối mọi giải, 2 tỉnh đầu tiên). */
