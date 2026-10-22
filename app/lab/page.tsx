@@ -2,6 +2,12 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { MLP, buildDataset, mulberry32, splitChrono, topK } from '@/lib/nn';
+import {
+  createMonteCarloRunner,
+  type MonteCarloResult,
+  type SimConfig,
+  type SimMode,
+} from '@/lib/simulation';
 import { PRIZE_COUNTS, PRIZE_DIGITS, MB_PRIZE_SPEC } from '@/lib/constants';
 import {
   buildCooccurrenceGraph,
@@ -162,11 +168,28 @@ export default function LabPage() {
   const [graphEval, setGraphEval] = useState<GraphEval | null>(null);
   const [graphBusy, setGraphBusy] = useState(false);
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Mô phỏng Monte Carlo (mục 6)
+  const [simMode, setSimMode] = useState<SimMode>('null');
+  const [simTrials, setSimTrials] = useState(100);
+  const [simDays, setSimDays] = useState(90);
+  const [simPerDay, setSimPerDay] = useState(30);
+  const [simK, setSimK] = useState(10);
+  const [simLookback, setSimLookback] = useState(5);
+  const [simHot, setSimHot] = useState('7, 42');
+  const [simBoost, setSimBoost] = useState(3);
+  const [simMlpTrials, setSimMlpTrials] = useState(3);
+  const [simMlpEpochs, setSimMlpEpochs] = useState(100);
+  const [simPhase, setSimPhase] = useState<'idle' | 'running' | 'done'>('idle');
+  const [simProg, setSimProg] = useState({ done: 0, total: 0 });
+  const [simResult, setSimResult] = useState<MonteCarloResult | null>(null);
+  const [simErr, setSimErr] = useState('');
+  const simTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Dọn interval khi unmount -> không rò rỉ timer
   useEffect(() => {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
+      if (simTimerRef.current) clearInterval(simTimerRef.current);
     };
   }, []);
 
@@ -322,6 +345,57 @@ export default function LabPage() {
     }, 30);
   };
 
+  /**
+   * Chạy mô phỏng Monte Carlo theo từng nhịp (không đơ UI): mỗi nhịp chạy
+   * 5 trial; các trial MLP đầu tiên chậm hơn (huấn luyện mạng) nên nhịp đó
+   * sẽ lâu hơn một chút nhưng trình duyệt vẫn phản hồi giữa các nhịp.
+   */
+  const runSim = () => {
+    const hot = simHot
+      .split(',')
+      .map((s) => parseInt(s.trim(), 10))
+      .filter((n) => !Number.isNaN(n) && n >= 0 && n < 100);
+    if (simMode === 'planted' && hot.length === 0) {
+      setSimErr('Chế độ tín hiệu cấy cần ít nhất một số hot, ví dụ "7, 42".');
+      return;
+    }
+    const cfg: SimConfig = {
+      days: simDays,
+      perDay: simPerDay,
+      k: simK,
+      lookback: simLookback,
+      trials: simTrials,
+      seed: 20261022,
+      mlpTrials: simMlpTrials,
+      mlpEpochs: simMlpEpochs,
+      mlpHidden: 32,
+      hot,
+      boost: simBoost,
+    };
+    const runner = createMonteCarloRunner(cfg, simMode);
+    setSimErr('');
+    setSimResult(null);
+    setSimPhase('running');
+    setSimProg({ done: 0, total: runner.total });
+    if (simTimerRef.current) clearInterval(simTimerRef.current);
+    simTimerRef.current = setInterval(() => {
+      for (let i = 0; i < 5 && !runner.finished(); i++) runner.step();
+      setSimProg({ done: runner.done, total: runner.total });
+      if (runner.finished()) {
+        if (simTimerRef.current) clearInterval(simTimerRef.current);
+        simTimerRef.current = null;
+        setSimResult(runner.result());
+        setSimPhase('done');
+      }
+    }, 0);
+  };
+
+  const stopSim = () => {
+    if (simTimerRef.current) clearInterval(simTimerRef.current);
+    simTimerRef.current = null;
+    setSimPhase('idle');
+  };
+
   /** Chi tiết node đang chọn: hạng PageRank, tần suất, gan, số hay về cùng. */
   const nodeDetail = useMemo(() => {
     if (selNode === null || !graphView || !days) return null;
@@ -343,6 +417,10 @@ export default function LabPage() {
 
   const graphBeatsFreq =
     graphEval !== null && graphEval.graph.p > graphEval.freq.p + 1e-9;
+
+  /** Chênh lệch trung bình tần suất − ngẫu nhiên trong mô phỏng (điểm phần trăm). */
+  const simGapPct = simResult ? (simResult.freq.mean - simResult.rand.mean) * 100 : 0;
+  const simGapSdPct = simResult ? simResult.freq.sd * 100 : 0;
 
   return (
     <div>
@@ -677,6 +755,202 @@ export default function LabPage() {
           )}
         </div>
       ) : null}
+
+      <div className="card">
+        <h3>6. Mô phỏng Monte Carlo — kiểm định pipeline đánh giá</h3>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Đấu nối kỷ luật eval từ tri thức LLM (kim chỉ nam 16/10): trước khi
+          tin điểm số trên dữ liệu thật, hãy kiểm định pipeline trên dữ liệu
+          mô phỏng có <b>ground truth đã biết</b> — ngẫu nhiên thuần (không tín
+          hiệu) và tín hiệu cấy (tín hiệu đã biết). Mọi trial tái lập được từ
+          seed cố định, đánh giá đúng kỷ luật thời gian (train quá khứ / test
+          tương lai). Lưu ý: phần chuyển sang được là kỷ luật eval, không phải
+          decoding — MLP không có temperature/top_p.
+        </p>
+        <div className="row">
+          <div className="field">
+            <label>Chế độ mô phỏng</label>
+            <select value={simMode} onChange={(e) => setSimMode(e.target.value as SimMode)} disabled={simPhase === 'running'}>
+              <option value="null">Ngẫu nhiên thuần (không tín hiệu)</option>
+              <option value="planted">Tín hiệu cấy (hot numbers)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Số trial</label>
+            <select value={simTrials} onChange={(e) => setSimTrials(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={20}>20</option>
+              <option value={50}>50</option>
+              <option value={100}>100</option>
+              <option value={200}>200</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Số ngày / lịch sử</label>
+            <select value={simDays} onChange={(e) => setSimDays(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={60}>60</option>
+              <option value={90}>90</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Số lô tô / ngày</label>
+            <select value={simPerDay} onChange={(e) => setSimPerDay(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={25}>25</option>
+              <option value={30}>30</option>
+              <option value={35}>35</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>k (số dự đoán mỗi kỳ)</label>
+            <select value={simK} onChange={(e) => setSimK(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={5}>5</option>
+              <option value={10}>10</option>
+              <option value={15}>15</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Lookback</label>
+            <select value={simLookback} onChange={(e) => setSimLookback(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={3}>3</option>
+              <option value={5}>5</option>
+              <option value={10}>10</option>
+            </select>
+          </div>
+        </div>
+        {simMode === 'planted' && (
+          <div className="row" style={{ marginTop: 8 }}>
+            <div className="field">
+              <label>Số hot cấy (cách nhau bằng dấu phẩy)</label>
+              <input value={simHot} onChange={(e) => setSimHot(e.target.value)} disabled={simPhase === 'running'} placeholder="7, 42" />
+            </div>
+            <div className="field">
+              <label>Độ tăng trọng số (boost)</label>
+              <select value={simBoost} onChange={(e) => setSimBoost(Number(e.target.value))} disabled={simPhase === 'running'}>
+                <option value={2}>2×</option>
+                <option value={3}>3×</option>
+                <option value={5}>5×</option>
+              </select>
+            </div>
+          </div>
+        )}
+        <div className="row" style={{ marginTop: 8 }}>
+          <div className="field">
+            <label>Số trial chạy MLP (đắt, nên ít)</label>
+            <select value={simMlpTrials} onChange={(e) => setSimMlpTrials(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={0}>0 (chỉ freq/random)</option>
+              <option value={1}>1</option>
+              <option value={3}>3</option>
+              <option value={5}>5</option>
+            </select>
+          </div>
+          <div className="field">
+            <label>Epoch MLP / trial</label>
+            <select value={simMlpEpochs} onChange={(e) => setSimMlpEpochs(Number(e.target.value))} disabled={simPhase === 'running'}>
+              <option value={50}>50</option>
+              <option value={100}>100</option>
+              <option value={200}>200</option>
+            </select>
+          </div>
+        </div>
+        <div className="row" style={{ marginTop: 12 }}>
+          <button onClick={runSim} disabled={simPhase === 'running'}>
+            {simPhase === 'running' ? 'Đang mô phỏng...' : 'Chạy mô phỏng'}
+          </button>
+          {simPhase === 'running' && (
+            <button className="ghost" onClick={stopSim}>Dừng</button>
+          )}
+        </div>
+        {simPhase === 'running' && (
+          <div style={{ marginTop: 8 }}>
+            <p className="muted">Trial {simProg.done}/{simProg.total}...</p>
+            <div className="progress">
+              <div style={{ width: `${simProg.total > 0 ? (simProg.done / simProg.total) * 100 : 0}%` }} />
+            </div>
+          </div>
+        )}
+        {simErr && <p style={{ color: '#f87171' }}>{simErr}</p>}
+
+        {simPhase === 'done' && simResult && (
+          <div style={{ marginTop: 16 }}>
+            <h4>
+              Kết quả mô phỏng ({simResult.mode === 'null' ? 'ngẫu nhiên thuần' : 'tín hiệu cấy'}
+              {simResult.mode === 'planted' && ` — hot: ${simResult.cfg.hot.map((n) => String(n).padStart(2, '0')).join(', ')} ×${simResult.cfg.boost}`},
+              {simResult.cfg.trials} trial, {simResult.cfg.days} ngày/lịch sử)
+            </h4>
+            <table className="grid">
+              <thead>
+                <tr>
+                  <th>Mô hình</th>
+                  <th>Precision@{simResult.cfg.k} TB</th>
+                  <th>Độ lệch chuẩn</th>
+                  <th>Min–Max</th>
+                  <th>% trial vượt random</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><b>Tần suất</b></td>
+                  <td className="num">{pct(simResult.freq.mean)}</td>
+                  <td className="num">{pct(simResult.freq.sd)}</td>
+                  <td className="num">{pct(simResult.freq.min)} – {pct(simResult.freq.max)}</td>
+                  <td className="num">{pct(simResult.freq.beatRandom)}</td>
+                </tr>
+                {simResult.mlp && (
+                  <tr>
+                    <td><b>MLP</b> ({simResult.mlp.n} trial)</td>
+                    <td className="num">{pct(simResult.mlp.mean)}</td>
+                    <td className="num">{pct(simResult.mlp.sd)}</td>
+                    <td className="num">{pct(simResult.mlp.min)} – {pct(simResult.mlp.max)}</td>
+                    <td className="num">{pct(simResult.mlp.beatRandom)}</td>
+                  </tr>
+                )}
+                <tr>
+                  <td>Ngẫu nhiên (baseline)</td>
+                  <td className="num">{pct(simResult.rand.mean)}</td>
+                  <td className="num">{pct(simResult.rand.sd)}</td>
+                  <td className="num">{pct(simResult.rand.min)} – {pct(simResult.rand.max)}</td>
+                  <td className="num">—</td>
+                </tr>
+              </tbody>
+            </table>
+            <p className="muted" style={{ fontSize: 13 }}>
+              Kỳ vọng lý thuyết khi đoán ngẫu nhiên: {pct(simResult.theory)}.
+              Chênh lệch tần suất − ngẫu nhiên: {simGapPct >= 0 ? '+' : ''}{simGapPct.toFixed(1)} điểm %,
+              độ lệch chuẩn {simGapSdPct.toFixed(1)} điểm %.
+            </p>
+            {simResult.mode === 'null' && Math.abs(simGapPct) < simGapSdPct && (
+              <div className="note">
+                <b>Kết luận:</b> trên dữ liệu ngẫu nhiên thuần, tần suất ≈ ngẫu nhiên
+                (chênh lệch nhỏ hơn một độ lệch chuẩn) — pipeline <b>không tự sinh
+                tín hiệu giả</b>. Đây là điều kiện cần để tin điểm số trên dữ liệu
+                thật: nếu pipeline "thấy" tín hiệu ở đây thì đó là lỗi, không phải
+                phát hiện.
+              </div>
+            )}
+            {simResult.mode === 'null' && Math.abs(simGapPct) >= 2 * simGapSdPct && (
+              <div className="note" style={{ borderColor: '#f87171' }}>
+                <b>CẢNH BÁO:</b> trên dữ liệu ngẫu nhiên thuần mà tần suất vẫn lệch
+                khỏi ngẫu nhiên hơn 2 độ lệch chuẩn — pipeline có thể đang rò rỉ
+                tín hiệu giả (leakage hoặc lỗi đánh giá). Cần kiểm tra lại trước
+                khi tin bất kỳ điểm số nào trên dữ liệu thật.
+              </div>
+            )}
+            {simResult.mode === 'planted' && (
+              <div className="note">
+                <b>Kết luận:</b> với tín hiệu cấy (hot {simResult.cfg.hot.map((n) => String(n).padStart(2, '0')).join(', ')} ×
+                {simResult.cfg.boost}), tần suất vượt ngẫu nhiên {pct(simResult.freq.beatRandom)} trial,
+                chênh lệch {simGapPct >= 0 ? '+' : ''}{simGapPct.toFixed(1)} điểm % — đây là{' '}
+                <b>ngưỡng nhạy của pipeline</b>: tín hiệu thật yếu hơn ngưỡng này sẽ
+                chìm trong nhiễu và không thể phân biệt với ngẫu nhiên.
+              </div>
+            )}
+            <p className="muted" style={{ fontSize: 13 }}>
+              Mô phỏng <b>không làm dự đoán chính xác hơn</b> — các kỳ quay thật là
+              độc lập ngẫu nhiên. Giá trị của nó là hiệu chuẩn độ tin cậy: biết
+              pipeline im lặng khi không có tín hiệu, và nhạy đến đâu khi có tín hiệu.
+            </p>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
