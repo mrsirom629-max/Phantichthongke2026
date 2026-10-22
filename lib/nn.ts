@@ -102,6 +102,52 @@ export class MLP {
     return a;
   }
 
+  /**
+   * Gradient của đầu ra thứ outIdx theo vector đầu vào — dùng để GIẢI THÍCH
+   * dự báo: đặc trưng đầu vào nào đẩy điểm của một số lên/xuống mạnh nhất.
+   * Lan truyền ngược đạo hàm sigmoid qua các tầng (không cập nhật trọng số).
+   * Trả về vector cùng chiều với x: grad[i] = d(score_outIdx)/d(x_i).
+   * Nhân với x[i] (gradient × input) sẽ ra "đóng góp" của đặc trưng i.
+   */
+  inputGrad(x: number[], outIdx: number): number[] {
+    // Lan truyền xuôi, giữ lại activation từng tầng
+    const acts: number[][] = [x.slice()];
+    for (let l = 0; l < this.W.length; l++) {
+      const next: number[] = [];
+      for (let i = 0; i < this.W[l].length; i++) {
+        let z = this.b[l][i];
+        const row = this.W[l][i];
+        for (let j = 0; j < row.length; j++) z += row[j] * acts[l][j];
+        next.push(MLP.sigmoid(z));
+      }
+      acts.push(next);
+    }
+    const L = this.W.length;
+    // delta tại tầng cuối: chỉ lấy đạo hàm của đầu ra outIdx
+    let delta = new Array<number>(acts[L].length).fill(0);
+    const aOut = acts[L][outIdx];
+    delta[outIdx] = aOut * (1 - aOut);
+    // Lan truyền ngược về tầng 1
+    for (let l = L; l >= 2; l--) {
+      const prev = acts[l - 1];
+      const next: number[] = new Array<number>(prev.length).fill(0);
+      for (let j = 0; j < prev.length; j++) {
+        let s = 0;
+        for (let i = 0; i < delta.length; i++) s += this.W[l - 1][i][j] * delta[i];
+        next[j] = s * prev[j] * (1 - prev[j]);
+      }
+      delta = next;
+    }
+    // Gradient theo đầu vào: W[0]^T · delta (đầu vào không qua sigmoid)
+    const grad = new Array<number>(x.length).fill(0);
+    for (let j = 0; j < x.length; j++) {
+      let s = 0;
+      for (let i = 0; i < delta.length; i++) s += this.W[0][i][j] * delta[i];
+      grad[j] = s;
+    }
+    return grad;
+  }
+
   /** BCE trung bình trên các đầu ra của một mẫu. */
   private static bce(out: number[], y: number[]): number {
     const eps = 1e-12;

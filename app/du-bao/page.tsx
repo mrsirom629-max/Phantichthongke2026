@@ -8,8 +8,11 @@ import {
   predictTopK,
   trainForecastMLP,
   type EnsembleForecastKind,
+  type EnsembleForecastResult,
   type TrainProgress,
 } from '@/lib/forecastModel';
+import { buildExplanation, scoreLabel, type ExplainRow } from '@/lib/explain';
+import { downloadFile, journalToMd, journalToTxt } from '@/lib/exportJournal';
 import { graphTopK } from '@/lib/graph';
 import { ensembleTopK } from '@/lib/ensemble';
 import {
@@ -37,6 +40,8 @@ type SimPhase = 'idle' | 'loading-days' | 'training' | 'preview' | 'saving' | 'd
 interface SimResult {
   numbers: string[];
   dataRange: ForecastEntry['dataRange'];
+  /** Giải thích "vì sao chọn số này" cho từng số (hiển thị bên nút Lưu). */
+  expl: ExplainRow[];
 }
 
 function loadLocal(): ForecastEntry[] {
@@ -200,22 +205,25 @@ export default function ForecastPage() {
       };
 
       let numbers: string[];
+      let expl: ExplainRow[] = [];
       if (model === 'mlp') {
         setPhase('training');
         setTrainProg({ epoch: 0, total: epochs, loss: 0 });
         const mlp = await trainForecastMLP(past, lookback, hidden, epochs, 0.5, 42, setTrainProg);
         numbers = predictTopK(mlp, past, lookback, k);
+        expl = buildExplanation({ model, numbers, past, lookback, mlp });
       } else if (model === 'all') {        // Ensemble: train MLP một lần rồi Borda-fusion với tần suất + PageRank
         setPhase('training');
         setTrainProg({ epoch: 0, total: epochs, loss: 0 });
         const mlp = await trainForecastMLP(past, lookback, hidden, epochs, 0.5, 42, setTrainProg);
         numbers = ensembleTopK(mlp, past, lookback, k);
+        expl = buildExplanation({ model, numbers, past, lookback, mlp });
       } else if (ENSEMBLE_MODELS.includes(model)) {
         // Ensemble từ Lab mục 7e: train 3 learner nên epoch giới hạn 100 để
         // tránh đơ trình duyệt (điểm đấu nối Lab → Dự báo, xem ghi chú dưới form).
         setPhase('training');
         await new Promise((r) => setTimeout(r, 30));
-        numbers = predictEnsembleTopK(
+        const res: EnsembleForecastResult = predictEnsembleTopK(
           model as EnsembleForecastKind,
           past,
           lookback,
@@ -223,13 +231,17 @@ export default function ForecastPage() {
           Math.min(epochs, 100),
           k,
         );
+        numbers = res.numbers;
+        expl = buildExplanation({ model, numbers, past, lookback, ensemble: res });
       } else if (model === 'graph') {
         // Đồ thị tri thức: PageRank trên đồ thị đồng xuất hiện của 90 ngày quá khứ
         numbers = graphTopK(past, k);
+        expl = buildExplanation({ model, numbers, past, lookback });
       } else {
         numbers = freqTopK(past, k);
+        expl = buildExplanation({ model, numbers, past, lookback });
       }
-      setSim({ numbers, dataRange });
+      setSim({ numbers, dataRange, expl });
       // Minh bạch khi bộ số trùng kỳ gần đây: dữ liệu train của 2 kỳ gần nhau
       // trùng ~98% + mô hình học cấu trúc tần suất biến đổi chậm → top-k ít đổi.
       // Đây là hành vi đúng, không phải lỗi — ghi chú để khỏi nhầm là treo máy.
@@ -402,6 +414,25 @@ export default function ForecastPage() {
     }
     return { rec, byModel };
   }, [merged]);
+
+  /** Xuất nhật ký đang hiển thị ra .txt / .md (tải về máy để lưu trữ). */
+  const exportJournal = (fmt: 'txt' | 'md') => {
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const mienLabel = mien === 'nam' ? 'Mien-Nam' : 'Mien-Bac';
+    if (fmt === 'txt') {
+      downloadFile(`nhat-ky-du-bao-${mienLabel}-${stamp}.txt`, journalToTxt(merged, mienLabel), 'text/plain;charset=utf-8');
+    } else {
+      downloadFile(`nhat-ky-du-bao-${mienLabel}-${stamp}.md`, journalToMd(merged, mienLabel), 'text/markdown;charset=utf-8');
+    }
+  };
+
+  /** Xuất nhật ký ra .docx thật (module docx nạp động khi bấm để nhẹ trang). */
+  const exportJournalDocx = async () => {
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    const mienLabel = mien === 'nam' ? 'Mien-Nam' : 'Mien-Bac';
+    const mod = await import('@/lib/exportDocx');
+    await mod.downloadDocx(merged, mienLabel, `nhat-ky-du-bao-${mienLabel}-${stamp}.docx`);
+  };
 
   const busy = phase === 'loading-days' || phase === 'training' || phase === 'saving';
 
@@ -589,6 +620,47 @@ export default function ForecastPage() {
               {sim.dataRange.live} ngày trực tiếp, {sim.dataRange.seed} ngày mẫu). Chế độ shadow —
               chỉ ghi nhận để đo lường.
             </p>
+            {sim.expl.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <h4 style={{ margin: '0 0 8px' }}>Vì sao mô hình chọn các số này?</h4>
+                <div style={{ overflowX: 'auto' }}>
+                  <table className="grid">
+                    <thead>
+                      <tr>
+                        <th>Số</th>
+                        <th>Hạng</th>
+                        <th>{scoreLabel(sim.expl[0].scoreKind)}</th>
+                        <th>Căn cứ mô hình dùng để xếp hạng</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sim.expl.map((row) => (
+                        <tr key={row.num}>
+                          <td className="num" style={{ fontWeight: 700 }}>{row.num}</td>
+                          <td className="num">#{row.rank}</td>
+                          <td className="num">
+                            {row.scoreKind === 'count' || row.scoreKind === 'borda' || row.scoreKind === 'votes'
+                              ? row.score.toFixed(0)
+                              : row.score.toFixed(3)}
+                          </td>
+                          <td style={{ fontSize: 13 }}>
+                            {row.facts.map((f, i) => (
+                              <div key={i}>{f}</div>
+                            ))}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <p className="muted" style={{ fontSize: 13 }}>
+                  Căn cứ trên giải thích <b>cách mô hình xếp hạng</b> — mô tả quá khứ và cách
+                  mô hình học từ quá khứ. Nó không chứng minh số đó sẽ ra: các kỳ quay độc lập
+                  ngẫu nhiên, và một số đứng hạng 1 nhiều ngày liên tiếp thường chỉ vì cửa sổ
+                  train gần như không đổi (~98% trùng nhau giữa 2 ngày liên tiếp) + seed cố định.
+                </p>
+              </div>
+            )}
             {phase !== 'done' ? (
               <button onClick={saveEntry} disabled={busy}>
                 {phase === 'saving' ? 'Đang lưu...' : 'Lưu vào nhật ký'}
@@ -609,6 +681,20 @@ export default function ForecastPage() {
           động lúc <b>17h30 hàng ngày</b> sau khi có số thật
           {serverReadonly && ' (nhật ký chung đang chỉ đọc — thiếu GITHUB_TOKEN, xem README).'}
         </p>
+        <div className="row" style={{ marginTop: 8 }}>
+          <button className="ghost" onClick={() => exportJournal('txt')}>
+            Xuất .txt
+          </button>
+          <button className="ghost" onClick={() => exportJournal('md')}>
+            Xuất .md
+          </button>
+          <button className="ghost" onClick={exportJournalDocx}>
+            Xuất .docx
+          </button>
+          <span className="muted" style={{ fontSize: 13 }}>
+            Tải nhật ký đang hiển thị ({mien === 'nam' ? 'Miền Nam' : 'Miền Bắc'}) về máy để lưu trữ.
+          </span>
+        </div>
         {merged.length === 0 ? (
           <p className="muted">Chưa có mô phỏng nào trong nhật ký.</p>
         ) : (

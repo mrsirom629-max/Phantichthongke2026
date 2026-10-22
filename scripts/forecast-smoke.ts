@@ -53,11 +53,13 @@ let failures = 0;
 const kinds: EnsembleForecastKind[] = ['bag', 'sub', 'soft', 'hard', 'blend', 'gb'];
 for (const kind of kinds) {
   try {
-    const out = predictEnsembleTopK(kind, days, 5, 16, 30, 10);
+    const res = predictEnsembleTopK(kind, days, 5, 16, 30, 10);
+    const out = res.numbers;
     const ok =
       out.length === 10 &&
       new Set(out).size === 10 &&
-      out.every((s) => /^\d{2}$/.test(s));
+      out.every((s) => /^\d{2}$/.test(s)) &&
+      res.scores.length === 100;
     console.log(`${ok ? 'PASS' : 'FAIL'} forecast ${kind}: [${out.join(' ')}]`);
     if (!ok) failures++;
   } catch (e) {

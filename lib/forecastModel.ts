@@ -123,6 +123,17 @@ export async function trainForecastMLP(
  */
 export type EnsembleForecastKind = 'bag' | 'sub' | 'soft' | 'hard' | 'blend' | 'gb';
 
+/** Kết quả đầy đủ của một mô hình ensemble — số + điểm + thành phần (để giải thích). */
+export interface EnsembleForecastResult {
+  numbers: string[];
+  /** Điểm ensemble cho từng số 00–99 tại feature kỳ mục tiêu. */
+  scores: number[];
+  /** Điểm từng mô hình thành phần (soft/hard/blend: MLP + tần suất). */
+  components?: { label: string; scores: number[] }[];
+  /** Trọng số blending tương ứng components (chỉ có ở kind 'blend'). */
+  weights?: number[];
+}
+
 export function predictEnsembleTopK(
   kind: EnsembleForecastKind,
   days: DayResult[],
@@ -130,13 +141,16 @@ export function predictEnsembleTopK(
   hidden: number,
   epochs: number,
   k: number,
-): string[] {
+): EnsembleForecastResult {
   const ds = buildDataset(days, lookback);
   if (ds.X.length === 0) throw new Error('Không đủ dữ liệu để dựng mẫu huấn luyện.');
   const feature = featureForNext(days, lookback);
-  const freqFn: ScoreFn = () => freqCounts(days);
+  const freqScores = freqCounts(days);
+  const freqFn: ScoreFn = () => freqScores;
   const LEARNERS = 3;
   let scoreFn: ScoreFn;
+  let components: { label: string; scores: number[] }[] | undefined;
+  let weights: number[] | undefined;
   switch (kind) {
     case 'bag':
       scoreFn = trainBagging(ds.X, ds.Y, { learners: LEARNERS, hidden, epochs, lr: 0.5, seed: 101 });
@@ -150,13 +164,23 @@ export function predictEnsembleTopK(
     case 'soft': {
       const mlp = new MLP([100, hidden, 100], 42);
       mlp.fit(ds.X, ds.Y, epochs, 0.5);
+      const mlpScores = mlp.forward(feature);
       scoreFn = softVote([(x) => mlp.forward(x), freqFn]);
+      components = [
+        { label: 'MLP', scores: mlpScores },
+        { label: 'Tần suất', scores: freqScores },
+      ];
       break;
     }
     case 'hard': {
       const mlp = new MLP([100, hidden, 100], 42);
       mlp.fit(ds.X, ds.Y, epochs, 0.5);
+      const mlpScores = mlp.forward(feature);
       scoreFn = hardVote([(x) => mlp.forward(x), freqFn], k);
+      components = [
+        { label: 'MLP', scores: mlpScores },
+        { label: 'Tần suất', scores: freqScores },
+      ];
       break;
     }
     case 'blend': {
@@ -170,8 +194,19 @@ export function predictEnsembleTopK(
       const mlpSubFn: ScoreFn = (x) => mlp.forward(x);
       const w = blendWeights([mlpSubFn, freqFn], Xbl, Ybl, k);
       scoreFn = weightedVote([mlpSubFn, freqFn], w);
+      components = [
+        { label: 'MLP', scores: mlp.forward(feature) },
+        { label: 'Tần suất', scores: freqScores },
+      ];
+      weights = w;
       break;
     }
   }
-  return topK(scoreFn(feature), k).map((i) => fmtNum(String(i)));
+  const scores = scoreFn(feature);
+  return {
+    numbers: topK(scores, k).map((i) => fmtNum(String(i))),
+    scores,
+    components,
+    weights,
+  };
 }
