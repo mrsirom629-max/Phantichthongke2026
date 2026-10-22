@@ -1,13 +1,31 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { MLP, buildDataset, mulberry32, splitChrono, topK } from '@/lib/nn';
+import { MLP, buildDataset, lotoOfDay, mulberry32, splitChrono, topK } from '@/lib/nn';
 import {
   createMonteCarloRunner,
   type MonteCarloResult,
   type SimConfig,
   type SimMode,
 } from '@/lib/simulation';
+import {
+  efa,
+  kmeans,
+  pca,
+  trainLDA,
+  type LDAResult,
+} from '@/lib/multivariate';
+import {
+  blendWeights,
+  evalScoreFn,
+  hardVote,
+  softVote,
+  trainBagging,
+  trainGradBoost,
+  trainSubspaces,
+  weightedVote,
+  type ScoreFn,
+} from '@/lib/ensemble2';
 import { PRIZE_COUNTS, PRIZE_DIGITS, MB_PRIZE_SPEC } from '@/lib/constants';
 import {
   buildCooccurrenceGraph,
@@ -184,6 +202,39 @@ export default function LabPage() {
   const [simResult, setSimResult] = useState<MonteCarloResult | null>(null);
   const [simErr, setSimErr] = useState('');
   const simTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Đa biến & Ensemble (mục 7)
+  const [multiBusy, setMultiBusy] = useState(false);
+  const [multiErr, setMultiErr] = useState('');
+  const [pcaView, setPcaView] = useState<{
+    explained: number[];
+    cumulative: number[];
+    pts: { x: number; y: number }[];
+  } | null>(null);
+  const [kmView, setKmView] = useState<{
+    assignments: number[];
+    sizes: number[];
+  } | null>(null);
+  const [efaView, setEfaView] = useState<{ loadings: number[][] } | null>(null);
+  const [ldaNum, setLdaNum] = useState('42');
+  const [ldaBusy, setLdaBusy] = useState(false);
+  const [ldaErr, setLdaErr] = useState('');
+  const [ldaResult, setLdaResult] = useState<LDAResult | null>(null);
+  const [ensBusy, setEnsBusy] = useState(false);
+  const [ensProg, setEnsProg] = useState('');
+  const [ensErr, setEnsErr] = useState('');
+  const [ensResult, setEnsResult] = useState<{
+    single: number;
+    bag: number;
+    sub: number;
+    soft: number;
+    hard: number;
+    blend: number;
+    gb: number;
+    freq: number;
+    rand: number;
+    n: number;
+    weights: number[];
+  } | null>(null);
 
   // Dọn interval khi unmount -> không rò rỉ timer
   useEffect(() => {
@@ -396,6 +447,201 @@ export default function LabPage() {
     setSimPhase('idle');
   };
 
+  /**
+   * Chạy phân tích đa biến (mục 7a–7c) trên dữ liệu đã tải: PCA trên feature
+   * tần suất, k-means trên hồ sơ đồng xuất hiện của 100 số, EFA 2 nhân tố.
+   * Toàn bộ là mô tả/khám phá — không dùng để dự báo.
+   */
+  const runMulti = () => {
+    if (!days || days.length < MIN_DAYS) {
+      setMultiErr('Cần tải dữ liệu trước (mục 1, ít nhất 20 ngày).');
+      return;
+    }
+    setMultiBusy(true);
+    setMultiErr('');
+    setTimeout(() => {
+      try {
+        const ds = buildDataset(days, lookback);
+        if (ds.X.length < 10) throw new Error(`Không đủ mẫu (chỉ tạo được ${ds.X.length} mẫu).`);
+        const pc = pca(ds.X, 5);
+        setPcaView({
+          explained: pc.explained,
+          cumulative: pc.cumulative,
+          pts: pc.scores.map((row) => ({ x: row[0], y: row[1] ?? 0 })),
+        });
+        // Hồ sơ đồng xuất hiện của mỗi số: hàng ma trận kề, chuẩn hóa theo tổng
+        const sorted = days.slice().sort((a, b) => cmpDate(a.date, b.date));
+        const g = buildCooccurrenceGraph(sorted);
+        const profiles: number[][] = [];
+        for (let i = 0; i < 100; i++) {
+          const row = new Array<number>(100).fill(0);
+          g.adj.get(i)?.forEach((w, j) => {
+            row[j] = w;
+          });
+          const s = row.reduce((a, b) => a + b, 0) || 1;
+          profiles.push(row.map((v) => v / s));
+        }
+        const km = kmeans(profiles, 5, 42);
+        setKmView({ assignments: km.assignments, sizes: km.sizes });
+        const ef = efa(ds.X, 2);
+        setEfaView({ loadings: ef.loadings });
+      } catch (e) {
+        setMultiErr(e instanceof Error ? e.message : 'Lỗi phân tích đa biến.');
+      } finally {
+        setMultiBusy(false);
+      }
+    }, 30);
+  };
+
+  /** LDA nhị phân: số đã chọn có xuất hiện vào kỳ tiếp theo không? */
+  const runLda = () => {
+    if (!days || days.length < MIN_DAYS) {
+      setLdaErr('Cần tải dữ liệu trước (mục 1, ít nhất 20 ngày).');
+      return;
+    }
+    const num = parseInt(ldaNum, 10);
+    if (Number.isNaN(num) || num < 0 || num > 99) {
+      setLdaErr('Nhập một số từ 00 đến 99.');
+      return;
+    }
+    setLdaBusy(true);
+    setLdaErr('');
+    setTimeout(() => {
+      try {
+        const sorted = days.slice().sort((a, b) => cmpDate(a.date, b.date));
+        const lotos = sorted.map(lotoOfDay);
+        const ds = buildDataset(days, lookback);
+        const y = ds.X.map((_, i) => (lotos[lookback + i].includes(num) ? 1 : 0));
+        const nTest = Math.max(1, Math.floor(ds.X.length * 0.3));
+        const nTrain = ds.X.length - nTest;
+        setLdaResult(
+          trainLDA(
+            ds.X.slice(0, nTrain),
+            y.slice(0, nTrain),
+            ds.X.slice(nTrain),
+            y.slice(nTrain),
+          ),
+        );
+      } catch (e) {
+        setLdaErr(e instanceof Error ? e.message : 'Lỗi chạy LDA.');
+      } finally {
+        setLdaBusy(false);
+      }
+    }, 30);
+  };
+
+  /**
+   * Chạy ensemble (mục 7e) theo từng bước (mỗi bước một learner, UI cập nhật
+   * tiến độ giữa các bước): MLP đơn → Bagging → Subspaces → Gradient boosting
+   * → Blending (học trọng số trên hold-out trong train). Soft/Hard vote tính
+   * ngay từ MLP đơn + tần suất. Epoch cố định 100 để giới hạn thời gian chạy.
+   */
+  const runEnsemble = () => {
+    if (!days || days.length < MIN_DAYS) {
+      setEnsErr('Cần tải dữ liệu trước (mục 1, ít nhất 20 ngày).');
+      return;
+    }
+    const ds = buildDataset(days, lookback);
+    if (ds.X.length < 10) {
+      setEnsErr(`Không đủ mẫu huấn luyện (chỉ tạo được ${ds.X.length} mẫu).`);
+      return;
+    }
+    const { Xtr, Ytr, Xte, Yte } = splitChrono(ds.X, ds.Y, 0.3);
+    setEnsBusy(true);
+    setEnsErr('');
+    setEnsResult(null);
+    const EPOCHS = 100;
+    const LEARNERS = 3;
+    const colSum = new Array<number>(100).fill(0);
+    for (const row of Xtr) for (let j = 0; j < 100; j++) colSum[j] += row[j];
+    const freqFn: ScoreFn = () => colSum;
+    const freqP = evalScoreFn(freqFn, Xte, Yte, k);
+    const rng = mulberry32(7);
+    const randP = evalScoreFn(() => randomK(rng, k), Xte, Yte, k);
+    let singleFn: ScoreFn | null = null;
+    let bagFn: ScoreFn | null = null;
+    let subFn: ScoreFn | null = null;
+    let gbFn: ScoreFn | null = null;
+    let blendFn: ScoreFn | null = null;
+    let blendW: number[] = [];
+    const steps: { label: string; run: () => void }[] = [
+      {
+        label: 'MLP đơn',
+        run: () => {
+          const m = new MLP([100, hidden, 100], 42);
+          m.fit(Xtr, Ytr, EPOCHS, LR);
+          singleFn = (x: number[]) => m.forward(x);
+        },
+      },
+      {
+        label: 'Bagging',
+        run: () => {
+          bagFn = trainBagging(Xtr, Ytr, { learners: LEARNERS, hidden, epochs: EPOCHS, lr: LR, seed: 101 });
+        },
+      },
+      {
+        label: 'Random subspaces',
+        run: () => {
+          subFn = trainSubspaces(Xtr, Ytr, { learners: LEARNERS, hidden, epochs: EPOCHS, lr: LR, seed: 102, frac: 0.5 });
+        },
+      },
+      {
+        label: 'Gradient boosting',
+        run: () => {
+          gbFn = trainGradBoost(Xtr, Ytr, { learners: LEARNERS, hidden, epochs: EPOCHS, lr: LR, seed: 103, learnRate: 0.3 });
+        },
+      },
+      {
+        label: 'Blending',
+        run: () => {
+          const nBl = Math.max(1, Math.floor(Xtr.length * 0.3));
+          const Xsub = Xtr.slice(0, Xtr.length - nBl);
+          const Ysub = Ytr.slice(0, Ytr.length - nBl);
+          const Xbl = Xtr.slice(Xtr.length - nBl);
+          const Ybl = Ytr.slice(Ytr.length - nBl);
+          const m2 = new MLP([100, hidden, 100], 43);
+          m2.fit(Xsub, Ysub, EPOCHS, LR);
+          const colSub = new Array<number>(100).fill(0);
+          for (const row of Xsub) for (let j = 0; j < 100; j++) colSub[j] += row[j];
+          const freqSubFn: ScoreFn = () => colSub;
+          const mlpSubFn: ScoreFn = (x: number[]) => m2.forward(x);
+          blendW = blendWeights([mlpSubFn, freqSubFn], Xbl, Ybl, k);
+          blendFn = weightedVote([mlpSubFn, freqSubFn], blendW);
+        },
+      },
+    ];
+    let si = 0;
+    const next = () => {
+      if (si >= steps.length) {
+        const soft = softVote([singleFn as ScoreFn, freqFn]);
+        const hard = hardVote([singleFn as ScoreFn, freqFn], k);
+        setEnsResult({
+          single: evalScoreFn(singleFn as ScoreFn, Xte, Yte, k),
+          bag: evalScoreFn(bagFn as ScoreFn, Xte, Yte, k),
+          sub: evalScoreFn(subFn as ScoreFn, Xte, Yte, k),
+          soft: evalScoreFn(soft, Xte, Yte, k),
+          hard: evalScoreFn(hard, Xte, Yte, k),
+          blend: evalScoreFn(blendFn as ScoreFn, Xte, Yte, k),
+          gb: evalScoreFn(gbFn as ScoreFn, Xte, Yte, k),
+          freq: freqP,
+          rand: randP,
+          n: Yte.length,
+          weights: blendW,
+        });
+        setEnsBusy(false);
+        setEnsProg('');
+        return;
+      }
+      setEnsProg(`Đang huấn luyện: ${steps[si].label} (${si + 1}/${steps.length})...`);
+      setTimeout(() => {
+        steps[si].run();
+        si++;
+        next();
+      }, 30);
+    };
+    setTimeout(next, 30);
+  };
+
   /** Chi tiết node đang chọn: hạng PageRank, tần suất, gan, số hay về cùng. */
   const nodeDetail = useMemo(() => {
     if (selNode === null || !graphView || !days) return null;
@@ -421,6 +667,14 @@ export default function LabPage() {
   /** Chênh lệch trung bình tần suất − ngẫu nhiên trong mô phỏng (điểm phần trăm). */
   const simGapPct = simResult ? (simResult.freq.mean - simResult.rand.mean) * 100 : 0;
   const simGapSdPct = simResult ? simResult.freq.sd * 100 : 0;
+
+  /** Màu gradient theo thứ tự thời gian cho scatter PCA (sớm = teal, muộn = tím). */
+  const scatterColor = (t: number): string => {
+    const c1 = [45, 212, 191];
+    const c2 = [167, 139, 250];
+    const c = c1.map((v, i) => Math.round(v + (c2[i] - v) * t));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+  };
 
   return (
     <div>
@@ -947,6 +1201,238 @@ export default function LabPage() {
               Mô phỏng <b>không làm dự đoán chính xác hơn</b> — các kỳ quay thật là
               độc lập ngẫu nhiên. Giá trị của nó là hiệu chuẩn độ tin cậy: biết
               pipeline im lặng khi không có tín hiệu, và nhạy đến đâu khi có tín hiệu.
+            </p>
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <h3>7. Đa biến &amp; Ensemble — nạp từ 16 slide kỹ thuật</h3>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Nạp từ bộ slide "6 Multivariate Techniques" và "Ensemble" vào Lab.
+          Điểm số ở đây — như mọi mô hình khác — <b>chưa hiệu chuẩn, chỉ dùng
+          để xếp hạng top-k</b>, không diễn giải thành "xác suất trúng".
+          PCA / K-means / EFA là <b>mô tả &amp; khám phá</b> trên dữ liệu quá
+          khứ; LDA và các ensemble được <b>chấm như bộ dự báo</b> (chia
+          train/test theo thời gian, so với baseline tần suất và ngẫu nhiên).
+          MANOVA và CCA không có bộ dự báo riêng — đúng bản chất, chúng là
+          kiểm định giả thuyết, và câu hỏi của chúng đã được trả lời bằng mục 6
+          (null check) và LDA bên dưới. Random forests = bagging + subspaces
+          trên cây quyết định; ở đây gốc học là MLP nên hai kỹ thuật đó đã có
+          mặt, không có cây riêng.
+        </p>
+
+        <h4>7a. PCA — Many variables. Fewer dimensions.</h4>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Nén 100 chiều tần suất thành vài thành phần chính. PC1 + PC2 giải
+          thích bao nhiêu phương sai? Các ngày có tạo thành cụm theo thời gian
+          không? (Chấm màu từ sớm → muộn.)
+        </p>
+        <div className="row">
+          <button onClick={runMulti} disabled={multiBusy || !days || days.length < MIN_DAYS}>
+            {multiBusy ? 'Đang phân tích...' : 'Chạy PCA + K-means + EFA'}
+          </button>
+          {(!days || days.length < MIN_DAYS) && (
+            <span className="muted">Cần tải dữ liệu ở mục 1 trước.</span>
+          )}
+        </div>
+        {multiErr && <p style={{ color: '#f87171' }}>{multiErr}</p>}
+        {pcaView && (
+          <div style={{ marginTop: 12 }}>
+            <table className="grid">
+              <thead>
+                <tr>
+                  <th>Thành phần</th>
+                  <th>Phương sai giải thích (PVE)</th>
+                  <th>Tích lũy</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pcaView.explained.map((v, i) => (
+                  <tr key={i}>
+                    <td>PC{i + 1}</td>
+                    <td className="num">{pct(v)}</td>
+                    <td className="num">{pct(pcaView.cumulative[i])}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {(() => {
+              const xs = pcaView.pts.map((p) => p.x);
+              const ys = pcaView.pts.map((p) => p.y);
+              const minX = Math.min(...xs);
+              const maxX = Math.max(...xs);
+              const minY = Math.min(...ys);
+              const maxY = Math.max(...ys);
+              const W = 320;
+              const H = 200;
+              const px = (v: number) => 10 + ((v - minX) / (maxX - minX || 1)) * (W - 20);
+              const py = (v: number) => H - 10 - ((v - minY) / (maxY - minY || 1)) * (H - 20);
+              return (
+                <svg viewBox={`0 0 ${W} ${H}`} style={{ width: '100%', height: 220, marginTop: 12 }}>
+                  {pcaView.pts.map((p, i) => (
+                    <circle
+                      key={i}
+                      cx={px(p.x)}
+                      cy={py(p.y)}
+                      r={3.5}
+                      fill={scatterColor(pcaView.pts.length > 1 ? i / (pcaView.pts.length - 1) : 0)}
+                    />
+                  ))}
+                </svg>
+              );
+            })()}
+            <p className="muted" style={{ fontSize: 13 }}>
+              Mỗi chấm là một ngày (trục ngang PC1, trục dọc PC2). PCA chỉ tóm
+              tắt phương sai — <b>không phát hiện nguyên nhân</b>, không dự báo.
+            </p>
+          </div>
+        )}
+
+        <h4 style={{ marginTop: 20 }}>7b. K-means — Discover groups without using labels.</h4>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Nhóm 100 số thành 5 cụm theo hồ sơ đồng xuất hiện (không dùng nhãn).
+          Cụm nào "hay đi cùng nhau" trong quá khứ? Đây là khám phá cấu trúc,
+          không phải tín hiệu dự báo.
+        </p>
+        {kmView && (
+          <div style={{ marginTop: 8 }}>
+            {kmView.sizes.map((size, c) => (
+              <div key={c} style={{ marginBottom: 10 }}>
+                <b>Cụm {c + 1}</b> <span className="muted">({size} số)</span>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                  {kmView.assignments.map((a, num) =>
+                    a === c ? (
+                      <span
+                        key={num}
+                        className="num"
+                        style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '4px 8px' }}
+                      >
+                        {String(num).padStart(2, '0')}
+                      </span>
+                    ) : null,
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <h4 style={{ marginTop: 20 }}>7c. EFA — What shared factors explain the correlations?</h4>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Trích 2 nhân tố ẩn bằng thành phần chính + xoay varimax. Số nào
+          "nặng" ở nhân tố nào? (Hệ số loading càng lớn, số đó càng gắn với
+          nhân tố đó.)
+        </p>
+        {efaView && (
+          <div style={{ marginTop: 8 }}>
+            {[0, 1].map((f) => {
+              const ranked = efaView.loadings
+                .map((row, num) => ({ num, v: row[f] }))
+                .sort((a, b) => Math.abs(b.v) - Math.abs(a.v))
+                .slice(0, 8);
+              return (
+                <div key={f} style={{ marginBottom: 8 }}>
+                  <b>Nhân tố {f + 1}</b>
+                  <span className="muted"> — top số theo |loading|:</span>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 4 }}>
+                    {ranked.map(({ num, v }) => (
+                      <span
+                        key={num}
+                        className="num"
+                        style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '4px 8px' }}
+                      >
+                        {String(num).padStart(2, '0')}
+                        <span className="muted"> {v.toFixed(2)}</span>
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <h4 style={{ marginTop: 20 }}>7d. LDA — Separate groups whose labels are known.</h4>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Phân biệt hai nhóm ngày: "số đã chọn xuất hiện vào kỳ tiếp theo" và
+          "không xuất hiện", bằng hàm phân biệt δ<sub>g</sub>(x) với hiệp
+          phương sai gộp (+ ridge). LDA chỉ tốt hơn base rate khi hai nhóm thật
+          sự khác nhau về vector trung bình.
+        </p>
+        <div className="row">
+          <div className="field">
+            <label>Số cần kiểm tra (00–99)</label>
+            <input value={ldaNum} onChange={(e) => setLdaNum(e.target.value)} disabled={ldaBusy} placeholder="42" />
+          </div>
+          <div className="field" style={{ alignSelf: 'flex-end' }}>
+            <button onClick={runLda} disabled={ldaBusy || !days || days.length < MIN_DAYS}>
+              {ldaBusy ? 'Đang chạy...' : 'Chạy LDA'}
+            </button>
+          </div>
+        </div>
+        {ldaErr && <p style={{ color: '#f87171' }}>{ldaErr}</p>}
+        {ldaResult && (
+          <table className="grid" style={{ marginTop: 8 }}>
+            <tbody>
+              <tr><td>Độ chính xác trên test</td><td className="num">{pct(ldaResult.accuracy)}</td></tr>
+              <tr><td>Base rate (luôn đoán lớp đa số)</td><td className="num">{pct(ldaResult.baseRate)}</td></tr>
+              <tr><td>Precision (lớp "xuất hiện")</td><td className="num">{pct(ldaResult.precision1)}</td></tr>
+              <tr><td>Recall (lớp "xuất hiện")</td><td className="num">{pct(ldaResult.recall1)}</td></tr>
+              <tr><td>Số kỳ test</td><td className="num">{ldaResult.nTest}</td></tr>
+            </tbody>
+          </table>
+        )}
+        {ldaResult && Math.abs(ldaResult.accuracy - ldaResult.baseRate) < 0.1 && (
+          <div className="note" style={{ marginTop: 8 }}>
+            LDA ≈ base rate — hai nhóm ngày không khác nhau đáng kể về vector
+            trung bình, đúng kỳ vọng với dữ liệu ngẫu nhiên độc lập.
+          </div>
+        )}
+
+        <h4 style={{ marginTop: 20 }}>7e. Ensemble — Bagging, Subspaces, Voting, Blending, Gradient boosting.</h4>
+        <p className="muted" style={{ fontSize: 13 }}>
+          Tất cả chấm trên cùng tập test với mục 4 (chia theo thời gian, k và
+          lookback lấy từ mục 2). Ensemble giảm phương sai / thiên lệch của mô
+          hình, không tạo tín hiệu từ dữ liệu ngẫu nhiên — nếu không vượt
+          baseline thì đó vẫn là kết quả đúng, không phải lỗi.
+        </p>
+        <div className="row">
+          <button onClick={runEnsemble} disabled={ensBusy || !days || days.length < MIN_DAYS}>
+            {ensBusy ? 'Đang chạy ensemble...' : 'Chạy ensemble'}
+          </button>
+          {(!days || days.length < MIN_DAYS) && (
+            <span className="muted">Cần tải dữ liệu ở mục 1 trước.</span>
+          )}
+        </div>
+        {ensBusy && <p className="muted">{ensProg}</p>}
+        {ensErr && <p style={{ color: '#f87171' }}>{ensErr}</p>}
+        {ensResult && (
+          <div style={{ marginTop: 12 }}>
+            <table className="grid">
+              <thead>
+                <tr>
+                  <th>Mô hình</th>
+                  <th>Precision@{k}</th>
+                  <th>Số kỳ test</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><b>MLP đơn</b></td><td className="num">{pct(ensResult.single)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td><b>Bagging</b> (3 MLP, bootstrap)</td><td className="num">{pct(ensResult.bag)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td><b>Random subspaces</b> (3 MLP, 50% đặc trưng)</td><td className="num">{pct(ensResult.sub)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td><b>Gradient boosting</b> (3 learner, học phần dư)</td><td className="num">{pct(ensResult.gb)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td><b>Soft voting</b> (MLP + tần suất)</td><td className="num">{pct(ensResult.soft)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td><b>Hard voting</b> (MLP + tần suất)</td><td className="num">{pct(ensResult.hard)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td><b>Blending</b> (trọng số học trên hold-out)</td><td className="num">{pct(ensResult.blend)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td>Baseline tần suất</td><td className="num">{pct(ensResult.freq)}</td><td className="num">{ensResult.n}</td></tr>
+                <tr><td>Baseline ngẫu nhiên</td><td className="num">{pct(ensResult.rand)}</td><td className="num">{ensResult.n}</td></tr>
+              </tbody>
+            </table>
+            <p className="muted" style={{ fontSize: 13 }}>
+              Trọng số blending (MLP / tần suất):{' '}
+              {ensResult.weights.map((w) => w.toFixed(2)).join(' / ')} — học trên
+              hold-out trong train, không nhìn test.
             </p>
           </div>
         )}

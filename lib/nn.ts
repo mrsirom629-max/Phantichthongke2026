@@ -117,6 +117,8 @@ export class MLP {
    * Huấn luyện SGD full-batch.
    * onEpoch(epoch, loss) gọi sau mỗi epoch — trang lab dùng để vẽ loss curve
    * và chia nhỏ quá trình train (không đơ UI).
+   * loss: 'bce' (mặc định, cho bài toán multi-label 0/1) hoặc 'mse' (cho
+   * gradient boosting: học phần dư đã map về [0,1]).
    */
   fit(
     X: number[][],
@@ -124,6 +126,7 @@ export class MLP {
     epochs: number,
     lr: number,
     onEpoch?: (epoch: number, loss: number) => void,
+    loss: 'bce' | 'mse' = 'bce',
   ): void {
     const n = X.length;
     if (n === 0 || epochs <= 0) return;
@@ -145,10 +148,17 @@ export class MLP {
         }
         const out = acts[acts.length - 1];
         const y = Y[s];
-        lossSum += MLP.bce(out, y);
-        // --- backward: BCE + sigmoid ở tầng cuối -> dz = (a - y) / m ---
+        lossSum +=
+          loss === 'mse'
+            ? out.reduce((sum, a, i) => sum + (a - y[i]) * (a - y[i]), 0) / out.length
+            : MLP.bce(out, y);
+        // --- backward: BCE + sigmoid ở tầng cuối -> dz = (a - y) / m;
+        // MSE + sigmoid -> dz = 2(a - y)·a(1 - a) / m ---
         const m = out.length;
-        let dz: number[] = out.map((a, i) => (a - y[i]) / m);
+        let dz: number[] =
+          loss === 'mse'
+            ? out.map((a, i) => ((2 * (a - y[i]) * a * (1 - a)) / m))
+            : out.map((a, i) => (a - y[i]) / m);
         for (let l = this.W.length - 1; l >= 0; l--) {
           const prev = acts[l];
           // lan truyền lỗi về tầng trước TRƯỚC khi cập nhật W (dùng W hiện tại)
