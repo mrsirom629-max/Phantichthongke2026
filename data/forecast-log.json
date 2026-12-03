@@ -142,7 +142,16 @@
       "25",
       "54"
     ],
-    "status": "pending",
-    "note": "Tạo từ trang Dự báo (shadow)"
+    "status": "reconciled",
+    "note": "Tạo từ trang Dự báo (shadow)",
+    "reconciledAt": "2026-12-03T09:41:48.830Z",
+    "metrics": {
+      "hits": 0,
+      "hitNumbers": [],
+      "precision": 0,
+      "recall": 0,
+      "truthSize": 28,
+      "baselinePrecision": 0.28
+    }
   }
 ]
