@@ -82,5 +82,36 @@
     ],
     "status": "pending",
     "note": "Baseline tần suất cho 01/10/2026 (shadow)"
+  },
+  {
+    "id": "fc-1796290883241-529007",
+    "createdAt": "2026-12-03T09:41:23.241Z",
+    "targetDate": "03-12-2026",
+    "mien": "nam",
+    "model": "mlp",
+    "modelVersion": "mlp-100-h-100-sigmoid-xavier-bce-sgd-v1",
+    "mode": "shadow",
+    "k": 3,
+    "params": {
+      "lookback": 10,
+      "hidden": 64,
+      "epochs": 500,
+      "lr": 0.5,
+      "seed": 42
+    },
+    "dataRange": {
+      "from": "05-09-2026",
+      "to": "02-12-2026",
+      "days": 89,
+      "live": 89,
+      "seed": 0
+    },
+    "numbers": [
+      "25",
+      "88",
+      "36"
+    ],
+    "status": "pending",
+    "note": "Tạo từ trang Dự báo (shadow)"
   }
 ]
